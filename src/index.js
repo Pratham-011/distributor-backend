@@ -37,6 +37,16 @@ app.use(express.json({ limit: '1mb' }));
 // Where users can reach you (no login needed: also shown on the login page)
 app.get('/api/support', (_req, res) => res.json({ phone: CONTACT.phones[0] || null, phones: CONTACT.phones, whatsapp: CONTACT.whatsapp, email: CONTACT.email, hours: CONTACT.hours, text: CONTACT.text }));
 app.get('/api/health', (_req, res) => res.json({ ok: true, db: db.kind, storage: storageKind, otp_demo: OTP_DEMO }));
+// For the uptime monitor: reads a real table, so it keeps the database active and fails (503) when the database is down
+app.get('/api/health/db', async (_req, res) => {
+  try {
+    await db.query('select id from organizations limit 1');
+    res.json({ ok: true });
+  } catch (e) {
+    console.error('[health] database check failed:', e.message);
+    res.status(503).json({ ok: false });
+  }
+});
 app.use('/api/auth', authRouter);
 app.use('/api/users', usersRouter);
 app.use('/api/org', orgRouter);
