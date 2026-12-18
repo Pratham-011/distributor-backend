@@ -10,9 +10,17 @@ import { getSettings, saveSettings, DEFAULTS } from '../settings.js';
 import { STATE_NAME } from '../states.js';
 import { KINDS } from './requests.js';
 import { removeFile } from '../storage.js';
+import { centralAdmin, LEGACY_PLATFORM_ADMIN, reportPayment, removePayment } from '../central.js';
 
 export const platformRouter = Router();
-platformRouter.use(requireAuth, (req, _res, next) => next(req.user.platform_admin ? undefined : new HttpError(403, 'Only the platform admin can open this page.')));
+// Run from the Nexorynth admin panel (see central.js). Signing in here as a platform admin only works with LEGACY_PLATFORM_ADMIN=1.
+platformRouter.use((req, res, next) => {
+  const central = centralAdmin(req);
+  if (central) { req.user = central; return next(); }
+  if (!LEGACY_PLATFORM_ADMIN) return next(new HttpError(403, 'Platform admin has moved to the Nexorynth admin panel.'));
+  return requireAuth(req, res, err => (err ? next(err) : next(req.user.platform_admin ? undefined : new HttpError(403, 'Only the platform admin can open this page.'))));
+});
+const orgName = async orgId => (await one('select name from organizations where id=$1', [orgId]))?.name || '';
 
 const q = async (sql, p = []) => (await db.query(sql, p)).rows;
 const one = async (sql, p = []) => (await db.query(sql, p)).rows[0];
@@ -64,7 +72,7 @@ async function rowStats(orgId) {
 platformRouter.get('/orgs', wrap(async (_req, res) => {
   const today = todayIndia(), since = addDays(today, -29);
   const [orgs, users, invites, use, files, counts, settings] = await Promise.all([
-    q(`select id, name, state_code, created_at, status, status_reason, plan_name, plan_price, billing_period, setup_fee, extra_users, parent_org_id, trial,
+    q(`select id, name, state_code, created_at, status, status_reason, plan_name, plan_price, billing_period, setup_fee, extra_users, parent_org_id, trial, billing_notes,
          period_start::text period_start, paid_until::text paid_until, auto_off from organizations order by created_at`),
     q(`select org_id, count(*)::int users, count(*) filter (where active)::int active_users,
          count(*) filter (where last_seen_at > now() - interval '30 days')::int used_30, max(coalesce(last_seen_at, last_login_at)) last_seen from users group by org_id`),
@@ -208,11 +216,13 @@ platformRouter.post('/orgs/:id/renew', wrap(async (req, res) => {
   const until = addDays(addMonths(from, months * periods), -1);
   const amount = clean(req.body.amount) === null ? Number(o.plan_price || 0) * periods : Number(money(req.body.amount, 'the amount'));
   const paidOn = ISO.test(req.body.paid_on || '') ? req.body.paid_on : today;
-  await db.tx(async t => {
+  const pay = await db.tx(async t => {
     await t.query(`update organizations set paid_until=$2, period_start=coalesce(period_start, $3), trial=false where id=$1`, [o.id, until, from]);
-    await t.query(`insert into org_payments (org_id, paid_on, amount, kind, period_from, period_to, note, created_by) values ($1,$2,$3,'subscription',$4,$5,$6,$7)`,
-      [o.id, paidOn, amount.toFixed(2), from, until, text(req.body.note, 200), req.user.email]);
+    return (await t.query(`insert into org_payments (org_id, paid_on, amount, kind, period_from, period_to, note, created_by) values ($1,$2,$3,'subscription',$4,$5,$6,$7)
+      returning id, paid_on::text paid_on, amount, kind, note`,
+      [o.id, paidOn, amount.toFixed(2), from, until, text(req.body.note, 200), req.user.email])).rows[0];
   });
+  reportPayment(pay, o.name);
   await logActivity(req, 'business.renewed', `Subscription renewed: paid until ${until}`, { from, until, amount }, platformActor(req, o.id));
   res.json({ ok: true, paid_until: until, period_from: from });
 }));
@@ -244,15 +254,17 @@ platformRouter.post('/orgs/:id/seats', wrap(async (req, res) => {
   const amount = clean(req.body.amount) === null ? add * s.extra_user_price : Number(money(req.body.amount, 'the amount'));
   const paidOn = ISO.test(req.body.paid_on || '') ? req.body.paid_on : todayIndia();
   const o = await db.tx(async t => {
-    const r = (await t.query(`update organizations set extra_users = extra_users + $2 where id=$1 returning extra_users`, [orgId, add])).rows[0];
+    const r = (await t.query(`update organizations set extra_users = extra_users + $2 where id=$1 returning extra_users, name`, [orgId, add])).rows[0];
     if (!r) return null;
     if (req.body.record !== false) {
-      await t.query(`insert into org_payments (org_id, paid_on, amount, kind, note, created_by) values ($1,$2,$3,'extra_user',$4,$5)`,
-        [orgId, paidOn, amount.toFixed(2), text(req.body.note, 200) || `${add} extra user${add === 1 ? '' : 's'}`, req.user.email]);
+      r.payment = (await t.query(`insert into org_payments (org_id, paid_on, amount, kind, note, created_by) values ($1,$2,$3,'extra_user',$4,$5)
+        returning id, paid_on::text paid_on, amount, kind, note`,
+        [orgId, paidOn, amount.toFixed(2), text(req.body.note, 200) || `${add} extra user${add === 1 ? '' : 's'}`, req.user.email])).rows[0];
     }
     return r;
   });
   if (!o) throw new HttpError(404, 'Business not found.');
+  if (o.payment) reportPayment(o.payment, o.name);
   await logActivity(req, 'business.seats_added', `${add} extra user${add === 1 ? '' : 's'} added to the plan (${o.extra_users} extra in total)`, { add, amount }, platformActor(req, orgId));
   res.json({ ok: true, extra_users: o.extra_users });
 }));
@@ -271,13 +283,14 @@ platformRouter.post('/orgs/:id/link-company', wrap(async (req, res) => {
   const s = await getSettings();
   const amount = clean(req.body.amount) === null ? s.extra_company_price : Number(money(req.body.amount, 'the amount'));
   const paidOn = ISO.test(req.body.paid_on || '') ? req.body.paid_on : todayIndia();
-  await db.tx(async t => {
+  const pay = await db.tx(async t => {
     await t.query(`update organizations set parent_org_id=$2 where id=$1`, [child, orgId]);
-    if (req.body.record !== false) {
-      await t.query(`insert into org_payments (org_id, paid_on, amount, kind, note, created_by) values ($1,$2,$3,'extra_company',$4,$5)`,
-        [orgId, paidOn, amount.toFixed(2), text(req.body.note, 200) || `Extra company: ${kid.name}`, req.user.email]);
-    }
+    if (req.body.record === false) return null;
+    return (await t.query(`insert into org_payments (org_id, paid_on, amount, kind, note, created_by) values ($1,$2,$3,'extra_company',$4,$5)
+      returning id, paid_on::text paid_on, amount, kind, note`,
+      [orgId, paidOn, amount.toFixed(2), text(req.body.note, 200) || `Extra company: ${kid.name}`, req.user.email])).rows[0];
   });
+  if (pay) reportPayment(pay, parent.name);
   await logActivity(req, 'business.company_linked', `${kid.name} linked as an extra company`, { child }, platformActor(req, orgId));
   res.json({ ok: true });
 }));
@@ -291,15 +304,18 @@ platformRouter.delete('/orgs/:id/link-company/:child', wrap(async (req, res) => 
 platformRouter.post('/orgs/:id/payments', wrap(async (req, res) => {
   const kind = PAYMENT_KINDS.includes(req.body.kind) ? req.body.kind : 'other';
   const paidOn = ISO.test(req.body.paid_on || '') ? req.body.paid_on : todayIndia();
-  const r = await one(`insert into org_payments (org_id, paid_on, amount, kind, note, created_by) select id, $2, $3, $4, $5, $6 from organizations where id=$1 returning id`,
+  const r = await one(`insert into org_payments (org_id, paid_on, amount, kind, note, created_by) select id, $2, $3, $4, $5, $6 from organizations where id=$1
+      returning id, paid_on::text paid_on, amount, kind, note`,
     [id(req), paidOn, money(req.body.amount, 'the amount'), kind, text(req.body.note, 200), req.user.email]);
   if (!r) throw new HttpError(404, 'Business not found.');
+  reportPayment(r, await orgName(req.params.id));
   res.json({ ok: true });
 }));
 
 platformRouter.delete('/orgs/:id/payments/:pid', wrap(async (req, res) => {
   if (!UUID.test(req.params.pid)) throw new HttpError(400, 'Bad reference.');
-  await db.query(`delete from org_payments where id=$1 and org_id=$2`, [req.params.pid, id(req)]);
+  const gone = await one(`delete from org_payments where id=$1 and org_id=$2 returning id`, [req.params.pid, id(req)]);
+  if (gone) removePayment(gone.id);
   res.json({ ok: true });
 }));
 
@@ -402,14 +418,16 @@ platformRouter.post('/orgs/:id/new-company', wrap(async (req, res) => {
     if (person) await t.query(`insert into users (org_id, email, name, password_hash, role) values ($1,$2,$3,$4,'owner')`, [o.id, person.email, person.name, person.password_hash]);
     else await t.query(`insert into invites (org_id, email, role) values ($1,$2,'owner')`, [o.id, inviteEmail]);
     if (b.record !== false) {
-      await t.query(`insert into org_payments (org_id, paid_on, amount, kind, note, created_by) values ($1,$2,$3,'extra_company',$4,$5)`,
-        [parent.id, todayIndia(), amount.toFixed(2), `Extra company: ${name}`, req.user.email]);
+      o.payment = (await t.query(`insert into org_payments (org_id, paid_on, amount, kind, note, created_by) values ($1,$2,$3,'extra_company',$4,$5)
+        returning id, paid_on::text paid_on, amount, kind, note`,
+        [parent.id, todayIndia(), amount.toFixed(2), `Extra company: ${name}`, req.user.email])).rows[0];
     }
     if (UUID.test(b.request_id || '')) {
       await t.query(`update requests set status='done', admin_note=coalesce(admin_note, 'Business created'), updated_at=now() where id=$1`, [b.request_id]);
     }
     return o;
   });
+  if (kid.payment) reportPayment(kid.payment, parent.name);
   await logActivity(req, 'business.company_created', `${name} created as an extra company (${person ? `Owner: ${person.email}` : `Owner invited: ${inviteEmail}`})`, { child: kid.id }, platformActor(req, parent.id));
   const owner = person ? person.email : inviteEmail;
   const emailed = await notifyAdded(owner, { orgName: name, role: 'owner', byName: 'The Reportly team', existing: !!person });

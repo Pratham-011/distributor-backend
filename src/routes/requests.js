@@ -9,6 +9,7 @@ import { logActivity } from '../activity.js';
 import { sendMail, mailReady } from '../mail.js';
 import { REQUEST_TO, REQUEST_CC } from '../contact.js';
 import { STATE_NAME } from '../states.js';
+import { reportRequest } from '../central.js';
 
 export const KINDS = {
   add_business: 'Add another business',
@@ -88,6 +89,7 @@ requestsRouter.post('/', limit, wrap(async (req, res) => {
     catch (e) { console.error('[request] could not email request', r.id, e.message); }
   } else console.warn(`[request] email is not set up; request ${r.id} (${kind}) from ${req.user.email} is only saved`);
   if (emailed) await db.query('update requests set emailed=true where id=$1', [r.id]);
+  reportRequest(r, req.user);   // also a ticket in the admin panel, where the team answers it
   await logActivity(req, 'request.sent', `Sent a request: ${subject}`, { request_id: r.id, kind });
   res.json({ ok: true, id: r.id, emailed });
 }));
