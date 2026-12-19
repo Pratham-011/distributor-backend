@@ -10,6 +10,7 @@ import { sendMail, mailReady } from '../mail.js';
 import { REQUEST_TO, REQUEST_CC } from '../contact.js';
 import { STATE_NAME } from '../states.js';
 import { reportRequest } from '../central.js';
+import { COMPANIES, DEFAULT_COMPANY, companyOf } from '../company.js';
 
 export const KINDS = {
   add_business: 'Add another business',
@@ -30,6 +31,14 @@ const limit = rateLimit({
 export const requestsRouter = Router();
 requestsRouter.use(requireAuth);
 
+/** Whose goods a new business will distribute; not chosen = the same as the business asking. */
+function chosenCompany(v, user) {
+  if (v === undefined || v === null || v === '') return companyOf(user.org_company) || DEFAULT_COMPANY;
+  const c = companyOf(v);
+  if (!c) throw new HttpError(400, `Please choose ${Object.values(COMPANIES).join(' or ')}.`);
+  return c;
+}
+
 /** The part of the request that depends on its kind. Throws a friendly error when something is missing. */
 function details(kind, user, b) {
   const p = b.payload || {};
@@ -39,13 +48,14 @@ function details(kind, user, b) {
     if (!business_name) throw new HttpError(400, 'Please enter the name of the new business.');
     const state_code = clip(p.state_code, 2);
     if (!STATE_NAME[state_code]) throw new HttpError(400, 'Please choose the GST state of the new business.');
+    const company = chosenCompany(p.company, user);
     const login = p.login === 'new' ? 'new' : 'same';
-    const out = { business_name, state_code, login };
+    const out = { business_name, state_code, company, login };
     if (login === 'new') {
       out.owner_name = clip(p.owner_name, 100); out.owner_email = clip(p.owner_email, 254).toLowerCase();
       if (!out.owner_name || !isEmail(out.owner_email)) throw new HttpError(400, 'For a new login, please enter the name and email of the person who will run the new business.');
     }
-    return { payload: out, subject: `Add business: ${business_name}` };
+    return { payload: out, subject: `Add business: ${business_name} (${COMPANIES[company]})` };
   }
   if (kind === 'add_user') {
     if (!hasRole(user, 'admin')) throw new HttpError(403, 'Only an Owner or Admin can ask for more people.');
@@ -67,7 +77,9 @@ function mailText(r, user, org) {
     `Plan: ${org.plan || 'none'}${org.paid_until ? `, until ${org.paid_until}` : ''}`, '',
     `Subject: ${r.subject}`,
   ].filter(x => x !== null);
-  for (const [k, v] of Object.entries(r.payload)) lines.push(`${k.replace(/_/g, ' ')}: ${k === 'state_code' ? (STATE_NAME[v] || v) : v}`);
+  for (const [k, v] of Object.entries(r.payload)) {
+    lines.push(k === 'company' ? `brand: ${COMPANIES[v] || v}` : `${k.replace(/_/g, ' ')}: ${k === 'state_code' ? (STATE_NAME[v] || v) : v}`);
+  }
   if (r.message) lines.push('', r.message);
   lines.push('', `Reply to this email to answer ${user.name}, or open Platform admin → Requests to handle it. Request id: ${r.id}`);
   return lines.join('\n');

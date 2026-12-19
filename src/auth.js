@@ -7,6 +7,7 @@ import { db } from './db.js';
 import { HttpError, wrap, uuidParam } from './http.js';
 import { logActivity } from './activity.js';
 import { STATE_NAME } from './states.js';
+import { COMPANIES, DEFAULT_COMPANY, companyOf } from './company.js';
 import { sendMail, mailReady, addedMail } from './mail.js';
 import { seatInfo } from './settings.js';
 
@@ -91,10 +92,11 @@ export function accessBlock(u) {
 function publicUser(u) {
   const sub = u.org_paid_until ? { paid_until: u.org_paid_until, days_left: daysBetween(todayIndia(), u.org_paid_until), auto_off: u.org_auto_off, trial: !!u.org_trial } : null;
   return { id: u.id, email: u.email, name: u.name, role: u.role, org_id: u.org_id, org_name: u.org_name, state_code: u.org_state || null,
+    company: u.org_company || DEFAULT_COMPANY,
     profile: { address: u.org_address || '', gstin: u.org_gstin || '', phone: u.org_phone || '', contact_email: u.org_contact_email || '' },
     platform_admin: isPlatformAdmin(u), subscription: sub };
 }
-const USER_WITH_ORG = `select u.*, o.name org_name, o.state_code org_state, o.status org_status, o.status_reason org_status_reason,
+const USER_WITH_ORG = `select u.*, o.name org_name, o.state_code org_state, o.brand org_company, o.status org_status, o.status_reason org_status_reason,
   o.paid_until::text org_paid_until, o.auto_off org_auto_off, o.trial org_trial,
   o.address org_address, o.gstin org_gstin, o.phone org_phone, o.contact_email org_contact_email from users u join organizations o on o.id=u.org_id`;
 
@@ -218,6 +220,9 @@ authRouter.post('/register', signupLimit, wrap(async (req, res) => {
   const name = String(req.body.name || '').trim().slice(0, 100);
   const business = String(req.body.business_name || '').trim().slice(0, 150);
   const state_code = String(req.body.state_code || '').trim();
+  // whose goods the new business distributes; older sign-up pages don't send it
+  const company = req.body.company === undefined ? DEFAULT_COMPANY : companyOf(req.body.company);
+  if (!company) throw new HttpError(400, `Please choose the company whose goods you distribute (${Object.values(COMPANIES).join(' or ')}).`);
   if (!isEmail(email)) throw new HttpError(400, 'Please enter a valid email address.');
   if (!name) throw new HttpError(400, 'Please enter your name.');
   checkPassword(req.body.password, email);
@@ -229,7 +234,7 @@ authRouter.post('/register', signupLimit, wrap(async (req, res) => {
     checkState(state_code);
   }
   const password_hash = await bcrypt.hash(String(req.body.password), BCRYPT_COST);
-  const extra = await issueOtp(email, 'register', { name, business, state_code, password_hash });
+  const extra = await issueOtp(email, 'register', { name, business, state_code, company, password_hash });
   res.json({ ok: true, email, joining: invite ? invite.org_name : null, ...extra });
 }));
 
@@ -250,9 +255,10 @@ authRouter.post('/verify', codeLimit, wrap(async (req, res) => {
       // a self-signed-up business gets a trial (TRIAL_DAYS), or waits for you to switch it on when TRIAL_DAYS=0
       const trialEnd = TRIAL_DAYS > 0 ? addDays(todayIndia(), TRIAL_DAYS) : null;
       orgId = (await t.query(
-        `insert into organizations (name, state_code, trial, plan_name, period_start, paid_until, auto_off, status, status_reason)
-         values ($1,$2,true,'Trial',$3,$4,true,$5,$6) returning id`,
-        [payload.business, payload.state_code || null, todayIndia(), trialEnd, TRIAL_DAYS > 0 ? 'active' : 'paused', TRIAL_DAYS > 0 ? null : 'Waiting to be switched on'])).rows[0].id;
+        `insert into organizations (name, state_code, brand, trial, plan_name, period_start, paid_until, auto_off, status, status_reason)
+         values ($1,$2,$7,true,'Trial',$3,$4,true,$5,$6) returning id`,
+        [payload.business, payload.state_code || null, todayIndia(), trialEnd, TRIAL_DAYS > 0 ? 'active' : 'paused', TRIAL_DAYS > 0 ? null : 'Waiting to be switched on',
+          companyOf(payload.company) || DEFAULT_COMPANY])).rows[0].id;
       role = 'owner'; newBusiness = true;
     }
     return (await t.query(

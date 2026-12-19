@@ -1,11 +1,32 @@
 // Report APIs. All sums happen in Postgres NUMERIC and come back as exact strings.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Router } from 'express';
 import { db } from '../db.js';
 import { requireAuth } from '../auth.js';
 import { HttpError, wrap } from '../http.js';
+import { REPORT_TYPES } from '../excel/reportTypes.js';
+import { BRANDS, COMPANIES, brandsIn } from '../company.js';
 
 export const reportsRouter = Router();
 reportsRouter.use(requireAuth);
+
+// ?company=cadbury|britannia: every report counts only that company's files. A business with both companies' goods
+// switches between them; without it a report counts every file. The queries below read doc_lines and stock_items by
+// name, so the filter is added once here, to every query of the request.
+const view = new AsyncLocalStorage();
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+reportsRouter.use((req, res, next) => {
+  const company = req.query.company;
+  if (!BRANDS.includes(company) || !UUID.test(req.user.org_id)) return next();
+  view.run({ org: req.user.org_id, company }, next);
+});
+// org id (checked above) and company (one of BRANDS) are safe to write into the query
+function scoped(sql) {
+  const v = view.getStore();
+  if (!v) return sql;
+  const own = t => `(select * from ${t} where org_id='${v.org}' and upload_id in (select id from uploads where org_id='${v.org}' and company='${v.company}'))`;
+  return sql.replace(/\b(from|join)\s+(doc_lines|stock_items)\b/g, (m, kw, t) => `${kw} ${own(t)} ${t}`);
+}
 
 const ISO = /^\d{4}-\d{2}-\d{2}$/;
 function range(req) {
@@ -14,8 +35,8 @@ function range(req) {
   if (from > to) throw new HttpError(400, 'The start date is after the end date.');
   return [req.user.org_id, from, to];
 }
-const q = async (sql, p) => (await db.query(sql, p)).rows;
-const one = async (sql, p) => (await db.query(sql, p)).rows[0];
+const q = async (sql, p) => (await db.query(scoped(sql), p)).rows;
+const one = async (sql, p) => (await db.query(scoped(sql), p)).rows[0];
 
 // ---- settled / unsettled ----
 // A bill is "settled" when its number is in a Delivery Report Collection file (table settled_bills). Numbers are compared as
@@ -340,24 +361,44 @@ reportsRouter.get('/collections/left', wrap(async (req, res) => {
 }));
 
 // ---------- stock ----------
-// Stock in hand per item, counted from the uploaded registers:
-//   purchases + returns from shops (credit notes) − sales − returns to the company (debit notes)
-// from the first uploaded day up to "as on". Stock held before the first upload isn't in any register, so if a
-// Stock Statement was uploaded on or before "as on", the latest one is the starting point and only files after it count.
+// Stock in hand per item, counted from the uploaded files:
+//   last stock count (Stock Statement) + bought (purchases) + came back from shops (credit notes)
+//   − sold (sales) − sent back to the company (debit notes)
+// Without a Stock Statement on or before "as on", the count starts at the first uploaded day (stock held before that
+// isn't in any file). Each company's goods are counted on their own: its own files and its own Stock Statements, so a
+// business with Cadbury and Britannia goods sees each company's stock separately (?company=cadbury|britannia).
 //  - sold per day: sales in the 30 days up to "as on", over the days that have sales uploaded
 //  - value: quantity × latest purchase rate on or before "as on" (or the statement's own rate)
 const LOW_DAYS = 7, EXCESS_DAYS = 45, EXPIRY_DAYS = 60;
+// rows of one company's uploads ($n = the company)
+const OWN = n => ` and upload_id in (select id from uploads where org_id=$1 and company=$${n})`;
+const STOCK_FILES = Object.values(REPORT_TYPES).filter(t => t.table === 'doc_lines' || t.key === 'stock').map(t => t.key);
+const SIGNS = { opening: 1, bought: 1, returned_in: 1, sold: -1, returned_out: -1 };
+const round3 = n => String(Number(n.toFixed(3)));
+
+/** The companies whose stock this business can see (its own setting, plus any company it has files of) and the one asked for. */
+async function stockCompany(req) {
+  const setting = brandsIn(req.user.org_company);
+  const have = (await q(`select distinct company from uploads where org_id=$1 and status='active' and company is not null
+    and report_type = any($2::text[])`, [req.user.org_id, STOCK_FILES])).map(r => r.company);
+  const companies = [...setting, ...BRANDS.filter(b => !setting.includes(b) && have.includes(b))];
+  const company = companies.includes(req.query.company) ? req.query.company : companies[0];
+  return { companies: companies.map(key => ({ key, name: COMPANIES[key] })), company };
+}
+// Britannia's files have no settled / unsettled bills: its stock always counts every bill
+const stockSettle = (req, company) => (company === 'britannia' ? 'all' : settleOf(req) === 'settled' ? 'settled' : 'all');
 
 reportsRouter.get('/stock', wrap(async (req, res) => {
   const org = req.user.org_id;
-  const s = settleOf(req) === 'settled' ? 'settled' : 'all';
-  const span = await one(`select min(doc_date)::text first, max(doc_date)::text last from doc_lines where org_id=$1`, [org]);
-  const lastStatement = (await one(`select max(as_on)::text d from stock_items where org_id=$1`, [org]))?.d;
+  const { companies, company } = await stockCompany(req);
+  const s = stockSettle(req, company);
+  const span = await one(`select min(doc_date)::text first, max(doc_date)::text last from doc_lines where org_id=$1${OWN(2)}`, [org, company]);
+  const lastStatement = (await one(`select max(as_on)::text d from stock_items where org_id=$1${OWN(2)}`, [org, company]))?.d;
   const latest = [span?.last, lastStatement].filter(Boolean).sort().at(-1) || null;
-  if (!latest) return res.json({ as_on: null, items: [] });
+  if (!latest) return res.json({ companies, company, as_on: null, items: [] });
   const asOn = ISO.test(req.query.as_on || '') ? req.query.as_on : latest;
-  const base = (await one(`select max(as_on)::text d from stock_items where org_id=$1 and as_on <= $2`, [org, asOn]))?.d || null;
-  const p = [org, asOn, base];   // $3 = statement date used as the starting point, or null = from the first upload
+  const base = (await one(`select max(as_on)::text d from stock_items where org_id=$1 and as_on <= $2${OWN(3)}`, [org, asOn, company]))?.d || null;
+  const p = [org, asOn, base, company];   // $3 = statement date used as the starting point, or null = from the first upload
 
   const [items, window] = await Promise.all([
     q(`with st as (
@@ -365,23 +406,23 @@ reportsRouter.get('/stock', wrap(async (req, res) => {
                 sum(value) / nullif(sum(closing_qty), 0) rate,
                 min(expiry) filter (where closing_qty > 0) expiry,
                 coalesce(sum(closing_qty) filter (where expiry <= $2::date + ${EXPIRY_DAYS}), 0) expiring_qty
-         from stock_items where org_id=$1 and as_on = $3::date group by sku_code),
+         from stock_items where org_id=$1 and as_on = $3::date${OWN(4)} group by sku_code),
        mv as (
          select sku_code, max(sku_name) name, max(brand) brand,
                 coalesce(sum(qty) filter (where doc_type='purchase'), 0) bought,
                 coalesce(sum(qty) filter (where doc_type='credit_note'), 0) returned_in,
                 coalesce(sum(qty) filter (where doc_type='sales'), 0) sold,
                 coalesce(sum(qty) filter (where doc_type='debit_note'), 0) returned_out
-         from doc_lines where org_id=$1 and doc_date <= $2 and ($3::date is null or doc_date > $3::date)${LINES(s)} group by sku_code),
+         from doc_lines where org_id=$1 and doc_date <= $2 and ($3::date is null or doc_date > $3::date)${OWN(4)}${LINES(s)} group by sku_code),
        s30 as (
          select sku_code, sum(qty) qty from doc_lines
-         where org_id=$1 and doc_type='sales' and doc_date > $2::date - 30 and doc_date <= $2${LINES(s)} group by sku_code),
+         where org_id=$1 and doc_type='sales' and doc_date > $2::date - 30 and doc_date <= $2${OWN(4)}${LINES(s)} group by sku_code),
        pr as (
          select distinct on (sku_code) sku_code, taxable / nullif(qty, 0) rate from doc_lines
-         where org_id=$1 and doc_type='purchase' and qty > 0 and doc_date <= $2 order by sku_code, doc_date desc),
+         where org_id=$1 and doc_type='purchase' and qty > 0 and doc_date <= $2${OWN(4)} order by sku_code, doc_date desc),
        mrp as (   -- latest MRP printed on any sales or purchase line up to "as on"
          select distinct on (sku_code) sku_code, mrp from doc_lines
-         where org_id=$1 and mrp > 0 and doc_date <= $2 order by sku_code, doc_date desc)
+         where org_id=$1 and mrp > 0 and doc_date <= $2${OWN(4)} order by sku_code, doc_date desc)
        select coalesce(st.sku_code, mv.sku_code) code, coalesce(st.name, mv.name) name, coalesce(st.brand, mv.brand) brand,
               coalesce(st.qty, 0) opening, coalesce(mv.bought, 0) bought, coalesce(mv.returned_in, 0) returned_in,
               coalesce(mv.sold, 0) sold, coalesce(mv.returned_out, 0) returned_out,
@@ -392,13 +433,22 @@ reportsRouter.get('/stock', wrap(async (req, res) => {
        left join s30 on s30.sku_code = coalesce(st.sku_code, mv.sku_code)
        left join pr on pr.sku_code = coalesce(st.sku_code, mv.sku_code)
        left join mrp on mrp.sku_code = coalesce(st.sku_code, mv.sku_code)`, p),
-    one(`select count(distinct doc_date)::int days from doc_lines where org_id=$1 and doc_type='sales' and doc_date > $2::date - 30 and doc_date <= $2`, p.slice(0, 2)),
+    one(`select count(distinct doc_date)::int days from doc_lines where org_id=$1 and doc_type='sales' and doc_date > $2::date - 30 and doc_date <= $2${OWN(3)}`, [org, asOn, company]),
   ]);
 
+  // the whole count in one line: last count + bought + came back − sold − sent back = in stock (every item, also
+  // the ones left out of the table below)
+  const totals = { opening: 0, bought: 0, returned_in: 0, sold: 0, returned_out: 0, qty: 0 };
+  const values = { opening: 0, bought: 0, returned_in: 0, sold: 0, returned_out: 0, qty: 0 };
   const days = window.days;
   for (const it of items) {
+    const rate = it.rate == null ? null : Number(it.rate);
+    for (const k of Object.keys(totals)) {
+      totals[k] += Number(it[k]);
+      if (rate != null) values[k] += Number(it[k]) * rate;
+    }
     const qty = Number(it.qty), perDay = days ? Number(it.sold30) / days : 0;
-    it.qty = String(Number(qty.toFixed(3)));
+    it.qty = round3(qty);
     it.value = it.rate != null && qty > 0 ? (qty * Number(it.rate)).toFixed(2) : qty > 0 ? null : '0.00';
     it.per_day = perDay.toFixed(2);
     it.cover = perDay > 0 && qty > 0 ? Math.floor(qty / perDay) : null;
@@ -418,14 +468,18 @@ reportsRouter.get('/stock', wrap(async (req, res) => {
     b.items++; b.qty += Number(i.qty); b.value += Number(i.value || 0);
     return m;
   }, {})).map(b => ({ ...b, value: b.value.toFixed(2) })).sort((a, b) => b.value - a.value);
-  const count = s => list.filter(i => i.status === s).length;
+  const count = st => list.filter(i => i.status === st).length;
   res.json({
+    companies, company,
     as_on: asOn, latest, first: span?.first || null, base, sales_days: days, settle: s,
     limits: { low: LOW_DAYS, excess: EXCESS_DAYS, expiry: EXPIRY_DAYS },
+    totals: Object.fromEntries(Object.entries(totals).map(([k, v]) => [k, round3(v)])),
+    totals_value: Object.fromEntries(Object.entries(values).map(([k, v]) => [k, v.toFixed(2)])),
     summary: {
       value: sum(inStock, 'value').toFixed(2), unvalued: inStock.filter(i => i.value == null).length,
       items: inStock.length, qty: sum(inStock, 'qty'),
       out: count('out'), low: count('low'), minus: count('minus'), no_sales: count('no_sales'),
+      minus_qty: round3(-list.filter(i => i.status === 'minus').reduce((a, i) => a + Number(i.qty), 0)),
       excess_value: sum(list.filter(i => i.status === 'excess'), 'value').toFixed(2),
       no_sales_value: sum(list.filter(i => i.status === 'no_sales'), 'value').toFixed(2),
       near_expiry: list.filter(i => i.near_expiry).length,
@@ -434,43 +488,122 @@ reportsRouter.get('/stock', wrap(async (req, res) => {
   });
 }));
 
-// Every purchase, sale and return of one item over the period the Stock page counts, with the running stock
+// Stock check between two physical counts (Stock Statements) of one company: what the files say should be in the
+// godown on the later count, against what was counted. A shortage is stock that left without a bill (or a file that
+// is missing); extra stock is stock that came in without a purchase in the files (or a bill made but the goods not sent).
+reportsRouter.get('/stock/check', wrap(async (req, res) => {
+  const org = req.user.org_id;
+  const { companies, company } = await stockCompany(req);
+  const counts = await q(`select as_on::text d, count(distinct sku_code)::int items, sum(closing_qty) qty from stock_items
+    where org_id=$1${OWN(2)} group by as_on order by as_on desc limit 120`, [org, company]);
+  const out = { companies, company, counts };
+  if (counts.length < 2) return res.json({ ...out, check: null });
+  const isCount = d => counts.some(c => c.d === d);
+  let to = isCount(req.query.to) ? req.query.to : counts[0].d;
+  let from = isCount(req.query.from) && req.query.from < to ? req.query.from : counts.find(c => c.d < to)?.d;
+  if (!from) [to, from] = [counts[0].d, counts[1].d];
+  const p = [org, from, to, company];
+
+  const [rows, gaps] = await Promise.all([
+    q(`with a as (select sku_code, max(sku_name) name, max(brand) brand, sum(closing_qty) qty, sum(value) / nullif(sum(closing_qty), 0) rate
+           from stock_items where org_id=$1 and as_on = $2::date${OWN(4)} group by sku_code),
+         b as (select sku_code, max(sku_name) name, max(brand) brand, sum(closing_qty) qty, sum(value) / nullif(sum(closing_qty), 0) rate
+           from stock_items where org_id=$1 and as_on = $3::date${OWN(4)} group by sku_code),
+         mv as (select sku_code, max(sku_name) name, max(brand) brand,
+                  coalesce(sum(qty) filter (where doc_type='purchase'), 0) bought,
+                  coalesce(sum(qty) filter (where doc_type='credit_note'), 0) returned_in,
+                  coalesce(sum(qty) filter (where doc_type='sales'), 0) sold,
+                  coalesce(sum(qty) filter (where doc_type='debit_note'), 0) returned_out
+           from doc_lines where org_id=$1 and doc_date > $2::date and doc_date <= $3::date${OWN(4)} group by sku_code),
+         pr as (select distinct on (sku_code) sku_code, taxable / nullif(qty, 0) rate from doc_lines
+           where org_id=$1 and doc_type='purchase' and qty > 0 and doc_date <= $3::date${OWN(4)} order by sku_code, doc_date desc)
+       select coalesce(a.sku_code, b.sku_code, mv.sku_code) code, coalesce(b.name, a.name, mv.name) name, coalesce(b.brand, a.brand, mv.brand) brand,
+              coalesce(a.qty, 0) opening, coalesce(mv.bought, 0) bought, coalesce(mv.returned_in, 0) returned_in,
+              coalesce(mv.sold, 0) sold, coalesce(mv.returned_out, 0) returned_out, coalesce(b.qty, 0) counted, b.sku_code is not null in_count,
+              round(coalesce(pr.rate, b.rate, a.rate), 4) rate
+       from a full join b on b.sku_code = a.sku_code
+       full join mv on mv.sku_code = coalesce(a.sku_code, b.sku_code)
+       left join pr on pr.sku_code = coalesce(a.sku_code, b.sku_code, mv.sku_code)`, p),
+    // days between the counts without a sales file: until they are uploaded, their sales look like missing stock
+    q(`select d::date::text as gap_day from generate_series($2::date + 1, $3::date, interval '1 day') d
+       where not exists (select 1 from doc_lines where org_id=$1 and doc_type='sales' and doc_date = d::date${OWN(4)})
+       order by 1`, p),
+  ]);
+
+  const t = { opening: 0, bought: 0, returned_in: 0, sold: 0, returned_out: 0, expected: 0, counted: 0,
+    short_qty: 0, short_value: 0, extra_qty: 0, extra_value: 0, unvalued: 0 };
+  const items = [];
+  for (const r of rows) {
+    const expected = Object.entries(SIGNS).reduce((a, [k, sign]) => a + sign * Number(r[k]), 0);
+    const diff = Number(r.counted) - expected;
+    const rate = r.rate == null ? null : Number(r.rate);
+    const it = { ...r, ...Object.fromEntries(['opening', 'bought', 'returned_in', 'sold', 'returned_out', 'counted'].map(k => [k, round3(Number(r[k]))])),
+      expected: round3(expected), diff: round3(diff),
+      diff_value: rate == null ? null : (diff * rate).toFixed(2),
+      status: Math.abs(diff) < 0.0005 ? 'ok' : diff < 0 ? 'short' : 'extra' };
+    for (const k of Object.keys(SIGNS)) t[k] += Number(r[k]);
+    t.expected += expected; t.counted += Number(r.counted);
+    if (it.status === 'short') { t.short_qty -= diff; t.short_value -= rate == null ? 0 : diff * rate; }
+    if (it.status === 'extra') { t.extra_qty += diff; t.extra_value += rate == null ? 0 : diff * rate; }
+    if (it.status !== 'ok' && rate == null) t.unvalued++;
+    items.push(it);
+  }
+  // biggest money first: what to look at first
+  items.sort((x, y) => (x.status === 'ok') - (y.status === 'ok') || Math.abs(Number(y.diff_value || 0)) - Math.abs(Number(x.diff_value || 0)) || Math.abs(y.diff) - Math.abs(x.diff));
+  const n = st => items.filter(i => i.status === st).length;
+  res.json({
+    ...out,
+    check: {
+      from, to, items,
+      totals: Object.fromEntries(Object.entries(t).map(([k, v]) => [k, k.endsWith('_value') ? v.toFixed(2) : k === 'unvalued' ? v : round3(v)])),
+      items_checked: items.length, items_ok: n('ok'), items_short: n('short'), items_extra: n('extra'),
+      days_without_sales: gaps.map(g => g.gap_day),
+    },
+  });
+}));
+
+// Every purchase, sale and return of one item over the period the Stock page counts (or between two counts: ?from=),
+// with the running stock
 reportsRouter.get('/stock/item', wrap(async (req, res) => {
   const org = req.user.org_id;
   const code = String(req.query.code || '');
   const asOn = ISO.test(req.query.as_on || '') ? req.query.as_on : null;
   if (!code || !asOn) throw new HttpError(400, 'Please choose an item.');
-  const s = settleOf(req) === 'settled' ? 'settled' : 'all';
-  const base = (await one(`select max(as_on)::text d from stock_items where org_id=$1 and as_on <= $2`, [org, asOn]))?.d || null;
-  const opening = base ? (await one(`select coalesce(sum(closing_qty),0) q from stock_items where org_id=$1 and as_on=$2 and sku_code=$3`, [org, base, code])).q : '0';
+  const { company } = await stockCompany(req);
+  const s = stockSettle(req, company);
+  const base = ISO.test(req.query.from || '') && req.query.from < asOn ? req.query.from
+    : (await one(`select max(as_on)::text d from stock_items where org_id=$1 and as_on <= $2${OWN(3)}`, [org, asOn, company]))?.d || null;
+  const opening = base ? (await one(`select coalesce(sum(closing_qty),0) q from stock_items where org_id=$1 and as_on=$2 and sku_code=$3${OWN(4)}`, [org, base, code, company])).q : '0';
   const lines = await q(`select doc_date::text date, doc_type type, doc_no, party_name, party_code, sum(qty) qty, sum(taxable) taxable
-    from doc_lines where org_id=$1 and sku_code=$2 and doc_date <= $3 and ($4::date is null or doc_date > $4::date)${LINES(s)}
+    from doc_lines where org_id=$1 and sku_code=$2 and doc_date <= $3 and ($4::date is null or doc_date > $4::date)${OWN(5)}${LINES(s)}
     group by doc_date, doc_type, doc_no, party_name, party_code
     order by doc_date, case doc_type when 'purchase' then 1 when 'credit_note' then 2 when 'debit_note' then 3 else 4 end, doc_no
-    limit 5000`, [org, code, asOn, base]);
+    limit 5000`, [org, code, asOn, base, company]);
   let bal = Number(opening);
   for (const l of lines) {
     const inward = l.type === 'purchase' || l.type === 'credit_note';
     l.in = inward ? l.qty : null;
     l.out = inward ? null : l.qty;
     bal += (inward ? 1 : -1) * Number(l.qty);
-    l.balance = String(Number(bal.toFixed(3)));
+    l.balance = round3(bal);
   }
-  res.json({ base, opening, lines: lines.reverse() });   // newest first
+  res.json({ base, opening, closing: round3(bal), lines: lines.reverse() });   // newest first
 }));
 
 // In and out per item for the chosen dates, from the registers (works without a Stock Statement)
 reportsRouter.get('/stock/movement', wrap(async (req, res) => {
-  const p = range(req), s = settleOf(req);
+  const p = range(req);
+  const { company } = await stockCompany(req);
+  const s = company === 'britannia' ? 'all' : settleOf(req);
   const items = await q(`select sku_code code, max(sku_name) name, max(brand) brand,
       coalesce(sum(qty) filter (where doc_type='purchase'),0) purchased,
       coalesce(sum(qty) filter (where doc_type='sales'),0) sold,
       coalesce(sum(qty) filter (where doc_type='credit_note'),0) returned_in,
       coalesce(sum(qty) filter (where doc_type='debit_note'),0) returned_out
-    from doc_lines where org_id=$1 and doc_date between $2 and $3${LINES(s)} group by sku_code
-    order by sum(qty) filter (where doc_type='sales') desc nulls last limit 2000`, p);
-  for (const i of items) i.net = String(Number((Number(i.purchased) + Number(i.returned_in) - Number(i.sold) - Number(i.returned_out)).toFixed(3)));
-  res.json({ items });
+    from doc_lines where org_id=$1 and doc_date between $2 and $3${OWN(4)}${LINES(s)} group by sku_code
+    order by sum(qty) filter (where doc_type='sales') desc nulls last limit 2000`, [...p, company]);
+  for (const i of items) i.net = round3(Number(i.purchased) + Number(i.returned_in) - Number(i.sold) - Number(i.returned_out));
+  res.json({ company, items });
 }));
 
 // ---------- outstanding ----------

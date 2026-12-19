@@ -1,3 +1,6 @@
+import { brandsIn } from '../company.js';
+import { BRITANNIA_TYPES } from './britannia.js';
+
 // The six daily files and the fields we need from each.
 // `match` = header names (lower-case, spaces/punctuation removed) we auto-pick.
 // kind: date | text | money (2 dp) | qty | rate (4 dp) | pct | int
@@ -176,10 +179,17 @@ export const REPORT_TYPES = {
     ],
   },
 };
+// The types above are the Cadbury distributors' billing-software registers; the Stock Statement is for every company
+// (for Britannia it is the opening stock). Britannia's own exports are in britannia.js.
+for (const t of Object.values(REPORT_TYPES)) if (t.key !== 'stock') t.company = 'cadbury';
+Object.assign(REPORT_TYPES, BRITANNIA_TYPES);
 export const SNAPSHOT_TYPES = Object.values(REPORT_TYPES).filter(t => t.snapshot || t.key === 'outstanding').map(t => t.key);
 
-// the kinds of file people can choose (hidden ones only exist for earlier uploads)
-export const TYPE_LIST = Object.values(REPORT_TYPES).filter(t => !t.hidden).map(t => ({ key: t.key, label: t.label, short: t.short }));
+/** Whether a business of this company may upload this kind of file. */
+export const typeAllowed = (t, company) => !!t && !t.hidden && (!t.company || brandsIn(company).includes(t.company));
+// the kinds of file a business can choose (hidden ones only exist for earlier uploads)
+export const typesFor = company => Object.values(REPORT_TYPES).filter(t => typeAllowed(t, company)).map(t => ({ key: t.key, label: t.label, short: t.short }));
+export const TYPE_LIST = typesFor('cadbury');
 
 export const norm = s => String(s ?? '').toLowerCase().replace(/[^a-z0-9%]/g, '').replace(/%/g, '');
 
@@ -189,8 +199,8 @@ export function suggestMapping(typeKey, headers) {
   const used = new Set();
   const map = {};
   const normed = headers.map(h => ({ h, n: norm(h) }));
-  // Raw header text for % columns ("IGST %") vs amount columns ("IGST Amt"): keep them apart
-  const isPct = h => /%/.test(h);
+  // Raw header text for % columns ("IGST %", "CGST Percentage") vs amount columns ("IGST Amt"): keep them apart
+  const isPct = h => /%|percent/i.test(h);
   for (const f of t.fields) {
     for (const m of f.match) {
       const hit = normed.find(x => !used.has(x.h) && x.n === m && (f.kind === 'pct' ? isPct(x.h) : !isPct(x.h)));

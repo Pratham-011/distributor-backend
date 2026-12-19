@@ -2,6 +2,7 @@
 import crypto from 'node:crypto';
 import XLSX from 'xlsx';
 import { REPORT_TYPES, norm } from './reportTypes.js';
+import { BRITANNIA_SHEETS } from './britannia.js';
 
 const isEmpty = v => v === null || v === undefined || (typeof v === 'string' && v.trim() === '');
 const cellText = v => (v instanceof Date ? fmtDate(v) : isEmpty(v) ? '' : String(v).trim());
@@ -19,11 +20,14 @@ export function readGrid(buffer, fileName = '') {
   } catch {
     throw new Error('This file could not be opened. Please upload the Excel (.xls / .xlsx) or CSV file exactly as exported.');
   }
-  // These exports carry empty Sheet1/Sheet2; use the sheet that has the most filled rows.
+  // These exports carry empty Sheet1/Sheet2; use the sheet that has the most filled rows, unless the workbook has a
+  // sheet a file type names (Britannia's Daily Client Sheet: the bills are in "Raw Details").
   // Rows are counted straight from the parsed sheet and only the chosen sheet is turned into a grid,
   // so a workbook with several sheets isn't held in memory twice.
   let best = null;
-  for (const name of wb.SheetNames) {
+  const named = wb.SheetNames.find(n => BRITANNIA_SHEETS.some(s => s.toLowerCase() === n.trim().toLowerCase()));
+  if (named && filledRows(wb.Sheets[named]) > 0) best = { name: named, filled: 1 };
+  else for (const name of wb.SheetNames) {
     const filled = filledRows(wb.Sheets[name]);
     if (!best || filled > best.filled) best = { name, filled };
   }
@@ -61,11 +65,25 @@ export function bannerOf(grid, headerRow) {
   return out;
 }
 
-export function detectType(banner, headers) {
-  const text = banner.join(' | ').toLowerCase();
-  for (const t of Object.values(REPORT_TYPES)) if (t.titles.some(x => text.includes(x))) return t.key;
-  // fall back to header shape
+const looksLikeStock = (text, h) => REPORT_TYPES.stock.titles.some(x => text.includes(x)) || h.has('closingqty') || h.has('clqty') || h.has('closingstock');
+
+// Britannia's exports have no title rows: they are known by their columns. Anything else can only be a Stock Statement.
+function britanniaType(banner, h) {
+  const t = Object.values(REPORT_TYPES).find(t => t.company === 'britannia' && t.detect?.(h));
+  return t ? t.key : looksLikeStock(banner.join(' | ').toLowerCase(), h) ? 'stock' : null;
+}
+
+export function detectType(banner, headers, company = 'cadbury') {
   const h = new Set(headers.map(norm));
+  if (company === 'britannia') return britanniaType(banner, h);
+  // Cadbury and Britannia: Britannia's exports are known by their own columns, anything else is read as Cadbury's
+  if (company === 'both') {
+    const br = Object.values(REPORT_TYPES).find(t => t.company === 'britannia' && t.detect?.(h));
+    if (br) return br.key;
+  }
+  const text = banner.join(' | ').toLowerCase();
+  for (const t of Object.values(REPORT_TYPES)) if (t.company !== 'britannia' && t.titles.some(x => text.includes(x))) return t.key;
+  // fall back to header shape
   if (h.has('billno') && h.has('series') && h.has('cash') && h.has('cheque') && h.has('credit') && h.has('partyname')) return 'delivery';
   if (h.has('crntype')) return 'credit_note';
   if (h.has('creditaccount') && h.has('debitaccount')) return 'receipt';

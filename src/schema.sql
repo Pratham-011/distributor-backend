@@ -400,3 +400,28 @@ alter table platform_expenses enable row level security;
 alter table requests          enable row level security;
 alter table settled_bills     enable row level security;
 alter table collections       enable row level security;
+
+-- whose goods the business distributes: cadbury (billing-software registers), britannia (Britannia's exports; sales
+-- and stock only) or both (one business with both companies' goods; each company's stock is counted separately)
+alter table organizations add column if not exists brand text not null default 'cadbury';
+alter table organizations drop constraint if exists organizations_brand_check;
+alter table organizations add constraint organizations_brand_check check (brand in ('cadbury','britannia','both'));
+-- which company's goods an upload is about. Each company's stock is counted from its own files and Stock Statements.
+alter table uploads add column if not exists company text;
+-- older uploads: Britannia's own files are Britannia's; everything else was Cadbury's, except the Stock Statements
+-- of a Britannia-only business that never had a Cadbury file
+update uploads u set company = case
+    when u.report_type like 'br\_%' then 'britannia'
+    when u.report_type = 'stock' and exists (select 1 from organizations o where o.id = u.org_id and o.brand = 'britannia')
+         and not exists (select 1 from uploads c where c.org_id = u.org_id and c.report_type <> 'stock' and c.report_type not like 'br\_%') then 'britannia'
+    else 'cadbury' end
+  where u.company is null;
+-- Britannia: item (material number) -> brand, from the "Master" sheet of the Daily Client Sheets, for files without brands (wholesale)
+create table if not exists sku_brands (
+  org_id     uuid not null references organizations(id) on delete cascade,
+  sku_code   text not null,
+  brand      text not null,
+  updated_at timestamptz not null default now(),
+  primary key (org_id, sku_code)
+);
+alter table sku_brands enable row level security;

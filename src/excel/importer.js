@@ -10,7 +10,8 @@ Decimal.set({ precision: 30, rounding: Decimal.ROUND_HALF_UP });
 const Z = new Decimal(0);
 const PAISA = new Decimal('0.01');
 const ROUND_OFF_MAX = new Decimal(1);
-const GSTIN_RE = /^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
+const DOC_AMOUNTS = ['qty', 'rate', 'mrp', 'amount', 'discount', 'taxable', 'igst_pct', 'igst', 'cgst_pct', 'cgst', 'sgst_pct', 'sgst', 'cess_pct', 'cess'];
+const GSTIN_RE =/^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
 
 const issue = (level, message, rows = []) => ({ level, message, rows: rows.slice(0, 30), count: rows.length });
 // an error that comes with a suggested correction for every row (the person can accept them)
@@ -76,7 +77,7 @@ const textVal = v => {
  * Memory: body.rows is used up (each raw row is let go once it is converted); body.totals is kept.
  * @returns {{ rows, issues, reconciliation, period, stats, errors:boolean }}
  */
-export function applyMapping(typeKey, body, mapping, { dateFormat = 'DMY', banner = {}, homeState, accept = [] } = {}) {
+export function applyMapping(typeKey, body, mapping, { dateFormat = 'DMY', banner = {}, homeState, accept = [], company = 'cadbury' } = {}) {
   const T = REPORT_TYPES[typeKey];
   const issues = [];
   const fields = T.fields.filter(f => mapping[f.key]);
@@ -96,6 +97,8 @@ export function applyMapping(typeKey, body, mapping, { dateFormat = 'DMY', banne
     body.rows[i] = null;   // the raw row is not needed again: let it go now rather than at the end
     const rec = { row_no: r._row };
     for (const f of T.fields) if (!mapping[f.key] && !['text', 'date'].includes(f.kind)) rec[f.key] = f.kind === 'int' ? 0 : Z;
+    // register lines always have every amount (a Britannia file may have no GST columns at all)
+    if (T.table === 'doc_lines') for (const k of DOC_AMOUNTS) rec[k] ??= Z;
     for (const f of fields) {
       const v = r[mapping[f.key]];
       try {
@@ -120,7 +123,9 @@ export function applyMapping(typeKey, body, mapping, { dateFormat = 'DMY', banne
     const blank = out.filter(r => !r[f.key]).map(r => r.row_no);
     if (blank.length) issues.push(issue('error', `"${f.label}" is empty on some rows`, blank));
   }
-  if (!out.length) issues.push(issue('error', 'No data rows found under the header row.'));
+  if (!out.length) issues.push(issue('error', T.empty || 'No data rows found under the header row.'));
+  // what a file type needs done to its rows before the checks (Britannia: units, codes, fixed supplier)
+  T.finish?.(out, issues);
 
   // ---- money rounding to paisa (as printed) ----
   for (const r of out) for (const f of fields) if (f.kind === 'money' && r[f.key] instanceof Decimal) r[f.key] = r[f.key].toDecimalPlaces(2);
@@ -149,7 +154,7 @@ export function applyMapping(typeKey, body, mapping, { dateFormat = 'DMY', banne
   if (T.table === 'doc_lines') docChecks(typeKey, out, mapping, issues, homeState, new Set(accept));
   if (typeKey === 'receipt') receiptChecks(out, issues);
   if (typeKey === 'outstanding') outstandingChecks(out, issues);
-  if (typeKey === 'stock') stockChecks(out, mapping, issues);
+  if (typeKey === 'stock') stockChecks(out, mapping, issues, company);
   if (typeKey === 'delivery') deliveryChecks(out, banner, issues);
   if (typeKey === 'collection') collectionChecks(out, issues);
 
@@ -221,7 +226,9 @@ function docChecks(typeKey, out, mapping, issues, homeState, accept) {
     suggested.set(r.row_no, { ...suggested.get(r.row_no), [field]: to });
   };
 
-  for (const r of out) r.brand = brandOf(r.sku_name);
+  // Cadbury brands come from the item name; Britannia files carry their own (or get it from earlier purchases when saved)
+  if (REPORT_TYPES[typeKey].company !== 'britannia') for (const r of out) r.brand = brandOf(r.sku_name);
+  else for (const r of out) r.brand ||= null;
 
   if (has('amount') && has('discount')) {
     const pending = [];
@@ -363,9 +370,10 @@ function receiptChecks(out, issues) {
   if (dup.length) issues.push(issue('error', 'The same receipt number appears more than once', [...new Set(dup)]));
 }
 
-function stockChecks(out, mapping, issues) {
+function stockChecks(out, mapping, issues, company) {
   for (const r of out) {
-    r.brand = brandOf(r.sku_name);
+    // a Britannia item's brand is taken from its purchases on the Stock page
+    r.brand = company === 'britannia' ? null : brandOf(r.sku_name);
     // no value column: work it out from the rate when there is one
     if (!mapping.value && mapping.rate) r.value = r.closing_qty.times(r.rate).toDecimalPlaces(2);
     else if (!mapping.value) r.value = null;

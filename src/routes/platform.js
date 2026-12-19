@@ -8,6 +8,7 @@ import { HttpError, wrap } from '../http.js';
 import { logActivity } from '../activity.js';
 import { getSettings, saveSettings, DEFAULTS } from '../settings.js';
 import { STATE_NAME } from '../states.js';
+import { COMPANIES, companyOf } from '../company.js';
 import { KINDS } from './requests.js';
 import { removeFile } from '../storage.js';
 import { centralAdmin, LEGACY_PLATFORM_ADMIN, reportPayment, removePayment } from '../central.js';
@@ -30,7 +31,7 @@ export const PERIOD_MONTHS = { monthly: 1, quarterly: 3, half_yearly: 6, yearly:
 const ONLINE_MIN = 5;
 const IDLE_HOURS = Number(process.env.SESSION_IDLE_HOURS) || 8;
 // tables that hold a business's data; size per business = the exact stored size of its rows
-const DATA_TABLES = ['doc_lines', 'receipts', 'outstanding_bills', 'stock_items', 'uploads', 'mapping_templates', 'activity_log', 'usage_blocks', 'org_payments', 'sessions', 'settled_bills', 'collections'];
+const DATA_TABLES = ['doc_lines', 'receipts', 'outstanding_bills', 'stock_items', 'uploads', 'mapping_templates', 'activity_log', 'usage_blocks', 'org_payments', 'sessions', 'settled_bills', 'collections', 'sku_brands'];
 const PAYMENT_KINDS = ['setup', 'subscription', 'extra_user', 'extra_company', 'other'];
 const EXPENSE_CATEGORIES = ['hosting', 'database', 'domain', 'email', 'support', 'marketing', 'tools', 'salary', 'other'];
 
@@ -72,7 +73,7 @@ async function rowStats(orgId) {
 platformRouter.get('/orgs', wrap(async (_req, res) => {
   const today = todayIndia(), since = addDays(today, -29);
   const [orgs, users, invites, use, files, counts, settings] = await Promise.all([
-    q(`select id, name, state_code, created_at, status, status_reason, plan_name, plan_price, billing_period, setup_fee, extra_users, parent_org_id, trial, billing_notes,
+    q(`select id, name, state_code, brand company, created_at, status, status_reason, plan_name, plan_price, billing_period, setup_fee, extra_users, parent_org_id, trial, billing_notes,
          period_start::text period_start, paid_until::text paid_until, auto_off from organizations order by created_at`),
     q(`select org_id, count(*)::int users, count(*) filter (where active)::int active_users,
          count(*) filter (where last_seen_at > now() - interval '30 days')::int used_30, max(coalesce(last_seen_at, last_login_at)) last_seen from users group by org_id`),
@@ -201,6 +202,19 @@ platformRouter.patch('/orgs/:id', wrap(async (req, res) => {
       clean(b.setup_fee) === null ? null : money(b.setup_fee, 'the setup fee'), clean(b.period_start), clean(b.paid_until), b.auto_off !== false, text(b.billing_notes, 500), extra]);
   if (!o) throw new HttpError(404, 'Business not found.');
   res.json({ ok: true });
+}));
+
+// Whose goods the business distributes (Cadbury / Britannia): decides its upload types and reports.
+// Data already uploaded stays; files of the other company's kind simply can't be uploaded any more.
+platformRouter.patch('/orgs/:id/company', wrap(async (req, res) => {
+  const company = companyOf(req.body.company);
+  if (!company) throw new HttpError(400, `Please choose ${Object.values(COMPANIES).join(' or ')}.`);
+  const o = await one(`update organizations o set brand=$2 from organizations old where o.id=$1 and old.id=o.id returning o.id, o.name, old.brand before`, [id(req), company]);
+  if (!o) throw new HttpError(404, 'Business not found.');
+  if (o.before !== company) {
+    await logActivity(req, 'business.company_changed', `Company changed from ${COMPANIES[o.before] || o.before} to ${COMPANIES[company]}`, { from: o.before, to: company }, platformActor(req, o.id));
+  }
+  res.json({ ok: true, company });
 }));
 
 // Extends "paid until" by whole billing periods and records the payment
@@ -394,6 +408,9 @@ platformRouter.post('/orgs/:id/new-company', wrap(async (req, res) => {
   const name = text(b.name, 150);
   if (!name) throw new HttpError(400, 'Please enter the name of the new business.');
   if (!STATE_NAME[b.state_code]) throw new HttpError(400, 'Please choose the GST state of the new business.');
+  // a new company sells the same goods as the one it is added to, unless another is chosen
+  const company = b.company === undefined ? src.brand : companyOf(b.company);
+  if (!company) throw new HttpError(400, `Please choose ${Object.values(COMPANIES).join(' or ')}.`);
   const sameLogin = b.login !== 'new';
   let person;           // whose name and password the new Owner row copies
   let inviteEmail = null;
@@ -412,9 +429,9 @@ platformRouter.post('/orgs/:id/new-company', wrap(async (req, res) => {
   const amount = clean(b.amount) === null ? s.extra_company_price : Number(money(b.amount, 'the amount'));
   const kid = await db.tx(async t => {
     const o = (await t.query(
-      `insert into organizations (name, state_code, parent_org_id, status, trial, plan_name, billing_period, period_start, paid_until, auto_off)
-       values ($1,$2,$3,'active',$4,$5,$6,$7,$8,$9) returning id, name`,
-      [name, b.state_code, parent.id, parent.trial, parent.plan_name, parent.billing_period, parent.period_start, parent.paid_until, parent.auto_off])).rows[0];
+      `insert into organizations (name, state_code, parent_org_id, status, trial, plan_name, billing_period, period_start, paid_until, auto_off, brand)
+       values ($1,$2,$3,'active',$4,$5,$6,$7,$8,$9,$10) returning id, name`,
+      [name, b.state_code, parent.id, parent.trial, parent.plan_name, parent.billing_period, parent.period_start, parent.paid_until, parent.auto_off, company])).rows[0];
     if (person) await t.query(`insert into users (org_id, email, name, password_hash, role) values ($1,$2,$3,$4,'owner')`, [o.id, person.email, person.name, person.password_hash]);
     else await t.query(`insert into invites (org_id, email, role) values ($1,$2,'owner')`, [o.id, inviteEmail]);
     if (b.record !== false) {
