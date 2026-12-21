@@ -21,7 +21,7 @@ export function readGrid(buffer, fileName = '') {
     throw new Error('This file could not be opened. Please upload the Excel (.xls / .xlsx) or CSV file exactly as exported.');
   }
   // These exports carry empty Sheet1/Sheet2; use the sheet that has the most filled rows, unless the workbook has a
-  // sheet a file type names (Britannia's Daily Client Sheet: the bills are in "Raw Details").
+  // sheet a file type names (Britannia's Daily Client Sheet: what was delivered is in "Collection Sheet").
   // Rows are counted straight from the parsed sheet and only the chosen sheet is turned into a grid,
   // so a workbook with several sheets isn't held in memory twice.
   let best = null;
@@ -139,8 +139,9 @@ export function bodyOf(grid, headerRow, headers) {
   return { rows, totals };
 }
 
+// a type read differently from before (layout 2 …) does not reuse formats saved for the old way
 export const signatureOf = (type, headers) =>
-  crypto.createHash('sha1').update(type + '|' + headers.map(norm).join('|')).digest('hex');
+  crypto.createHash('sha1').update(type + (REPORT_TYPES[type]?.layout ? '#' + REPORT_TYPES[type].layout : '') + '|' + headers.map(norm).join('|')).digest('hex');
 
 export const sha256 = buf => crypto.createHash('sha256').update(buf).digest('hex');
 

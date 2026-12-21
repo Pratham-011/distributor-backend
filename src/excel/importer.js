@@ -77,7 +77,7 @@ const textVal = v => {
  * Memory: body.rows is used up (each raw row is let go once it is converted); body.totals is kept.
  * @returns {{ rows, issues, reconciliation, period, stats, errors:boolean }}
  */
-export function applyMapping(typeKey, body, mapping, { dateFormat = 'DMY', banner = {}, homeState, accept = [], company = 'cadbury' } = {}) {
+export function applyMapping(typeKey, body, mapping, { dateFormat = 'DMY', banner = {}, homeState, accept = [], company = 'cadbury', ctx = null } = {}) {
   const T = REPORT_TYPES[typeKey];
   const issues = [];
   const fields = T.fields.filter(f => mapping[f.key]);
@@ -124,8 +124,9 @@ export function applyMapping(typeKey, body, mapping, { dateFormat = 'DMY', banne
     if (blank.length) issues.push(issue('error', `"${f.label}" is empty on some rows`, blank));
   }
   if (!out.length) issues.push(issue('error', T.empty || 'No data rows found under the header row.'));
-  // what a file type needs done to its rows before the checks (Britannia: units, codes, fixed supplier)
-  T.finish?.(out, issues);
+  // what a file type needs done to its rows before the checks (Britannia: units, codes, fixed supplier, GST split;
+  // ctx: what the type read from the rest of the file and from earlier uploads before the rows, see T.prepare)
+  T.finish?.(out, issues, ctx);
 
   // ---- money rounding to paisa (as printed) ----
   for (const r of out) for (const f of fields) if (f.kind === 'money' && r[f.key] instanceof Decimal) r[f.key] = r[f.key].toDecimalPlaces(2);
@@ -182,7 +183,8 @@ export function applyMapping(typeKey, body, mapping, { dateFormat = 'DMY', banne
       issues.push(issue('warning', `No ${typeKey === 'delivery' ? 'load date' : '"For Date"'} at the top of this file, so it is saved with today's date (${today.split('-').reverse().join('/')}).`));
     }
   } else {
-    const dateKey = T.fields.find(f => f.required && f.kind === 'date').key;
+    // (a Britannia Daily Client Sheet has no date column: its rows carry the sheet's date)
+    const dateKey = (T.fields.find(f => f.required && f.kind === 'date') || { key: 'doc_date' }).key;
     const dates = out.map(r => r[dateKey]).filter(Boolean).sort();
     period = { from: banner.from || dates[0] || null, to: banner.to || dates[dates.length - 1] || null };
     if (dates.length && period.from && (dates[0] < period.from || dates[dates.length - 1] > period.to)) {

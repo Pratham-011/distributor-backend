@@ -1,8 +1,9 @@
 // Britannia distributors: Britannia's own exports instead of a billing software's registers. Only sales and stock.
 // Every quantity is in packets (pieces), the unit the Daily Client Sheet bills in, so stock adds up across files:
-//  - Daily Client Sheet: the bills (sheet "Raw Details"), plus what came back to the godown, per load and item
-//    (sheet "Collection Sheet": billed − delivered = short supply + returns), which goes back into stock.
-//  - Wholesale: wholesale bills (BR-…), no GST split in the file.
+//  - Daily Client Sheet: what was really delivered, per load and item (sheet "Collection Sheet", "Total Delivered
+//    Qty"), dated with the sheet's own date (in its file name). What was billed but not delivered never left the
+//    godown, so it is simply not sold. The amount collected includes GST: it is split at the item's purchase GST rate.
+//  - Wholesale: wholesale bills (BR-…); the amount includes GST, split at the item's purchase GST rate.
 //  - Purchase: Britannia's invoices to the distributor (SAP export), packets from "Alternate Qty" (PAK).
 //  - Credit notes: only billing type ZRE moves goods (sent back to Britannia, in cases → packets). The rest
 //    (schemes, margins, claims) are money only and are skipped.
@@ -32,38 +33,38 @@ const material = v => (v === null || v === undefined ? v : String(v).trim().repl
 const TYPES = {
   br_sales: {
     key: 'br_sales', label: 'Britannia Daily Client Sheet', short: 'Daily sheet', table: 'doc_lines', docType: 'sales', company: 'britannia',
-    titles: [], sheet: 'Raw Details', additive: true, replaceBy: 'doc_no',
-    detect: h => h.has('billno') && h.has('prodcode') && h.has('saleqty'),
-    // two discount columns, one discount
-    derived: [{ name: 'Discount (special + trade)', sum: ['Spl_disc_amt', 'Tr_disc_amt'] }],
+    titles: [], sheet: 'Collection Sheet', additive: true, replaceBy: 'doc_no', layout: 2,
+    detect: h => h.has('loadno') && h.has('materialno') && h.has('totaldeliveredqty'),
     fields: [
-      f('doc_date', 'Bill date', 'date', ['billdate'], 1),
-      f('doc_no', 'Bill number', 'text', ['billno'], 1),
-      f('party_code', 'Shop code', 'text', ['custcode']),
-      f('party_name', 'Shop name', 'text', ['custname']),
-      f('sku_code', 'Item code', 'text', ['prodcode'], 1),
-      f('sku_name', 'Item name', 'text', ['prodname'], 1),
-      f('hsn', 'HSN code', 'text', ['hsncode']),
-      f('qty', 'Quantity (packets)', 'qty', ['saleqty'], 1),
-      // (the packet rate is printed rounded to paise, so it is not read: Quantity × Rate would never equal the amount)
-      f('mrp', 'MRP', 'money', ['mrppkt']),
-      f('amount', 'Amount (before discount)', 'money', ['grossamt']),
-      f('discount', 'Discount', 'money', ['discountspecialtrade']),
-      f('taxable', 'Taxable amount', 'money', ['taxableamt'], 1),
-      f('igst_pct', 'IGST %', 'pct', ['igstpercentage']),
-      f('igst', 'IGST amount', 'money', ['igstamount']),
-      f('cgst_pct', 'CGST %', 'pct', ['cgstpercentage']),
-      f('cgst', 'CGST amount', 'money', ['cgstamount'], 1),
-      f('sgst_pct', 'SGST %', 'pct', ['sgstpercentage']),
-      f('sgst', 'SGST amount', 'money', ['sgstamount'], 1),
-      f('cess', 'Cess amount', 'money', ['cessamt']),
-      f('load_no', 'Load number', 'text', ['loadnumber']),
+      f('doc_no', 'Load number', 'text', ['loadno'], 1),
+      f('sku_code', 'Item code', 'text', ['materialno'], 1),
+      f('sku_name', 'Item name', 'text', ['materialnodesc'], 1),
+      f('brand', 'Brand', 'text', ['branddesc']),
+      f('mrp', 'MRP', 'money', ['mrp']),
+      f('qty', 'Delivered quantity (packets)', 'qty', ['totaldeliveredqty'], 1),
+      f('gross', 'Amount to be collected (with GST)', 'money', ['totalamounttobecollected'], 1),
     ],
+    prepare: dailyPrepare,
+    finish(out, issues, ctx) {
+      // the whole sheet is one day: the date in its file name
+      if (!ctx?.date) issues.push(issue('error', 'The date of this Daily Client Sheet was not found in its file name. Please name the file with its date, like "Britannia_Daily Client Sheet 12-11-2026.xlsx", and upload it again.'));
+      // items billed but not delivered at all are not sales
+      const kept = out.filter(r => !(r.qty.isZero() && r.gross.isZero()));
+      out.splice(0, out.length, ...kept);
+      for (const r of out) {
+        const load = String(r.doc_no).trim();
+        r.doc_date = ctx?.date || null;
+        r.doc_no = `Load ${load}`;
+        r.load_no = load;
+        r.party_name = ctx?.da?.get(load) || `Load ${load}`;
+      }
+      splitGst(out, issues, ctx, 'daily');
+    },
     afterImport: dailyExtras,
   },
   br_wholesale: {
     key: 'br_wholesale', label: 'Britannia Wholesale', short: 'Wholesale', table: 'doc_lines', docType: 'sales', company: 'britannia',
-    titles: [], additive: true, replaceBy: 'doc_no',
+    titles: [], additive: true, replaceBy: 'doc_no', layout: 2,
     detect: h => h.has('docno') && h.has('material') && h.has('totalqty'),
     fields: [
       f('doc_date', 'Bill date', 'date', ['docdate'], 1),
@@ -72,11 +73,12 @@ const TYPES = {
       f('sku_name', 'Item name', 'text', ['materialdesc'], 1),
       f('mrp', 'MRP', 'money', ['mrp']),
       f('qty', 'Quantity (packets)', 'qty', ['totalqty'], 1),
-      f('taxable', 'Amount', 'money', ['netamount'], 1),
+      f('gross', 'Amount (with GST)', 'money', ['netamount'], 1),
     ],
-    finish(out, issues) {
+    prepare: async ({ rates }) => ({ rates: await rates() }),
+    finish(out, issues, ctx) {
       for (const r of out) r.party_name ||= 'Wholesale';
-      if (out.length) issues.push(issue('warning', 'This file has no GST split, so its amounts are counted as sales just as they are in the file.'));
+      splitGst(out, issues, ctx, 'wholesale');
     },
   },
   br_purchase: {
@@ -158,68 +160,95 @@ const asObjects = grid => {
   return grid.slice(1).map((r, i) => ({ _row: i + 2, ...Object.fromEntries(head.map((h, j) => [norm(h) || `c${j}`, r[j]])) }));
 };
 
+const pad = n => String(n).padStart(2, '0');
+/** The date in a file name: "Britannia_Daily Client Sheet 12-11-2026.xlsx" -> 2026-11-12 (day first; or 2026-11-12). */
+export function sheetDateOf(fileName) {
+  const s = String(fileName || '');
+  let y, mo, d, m = s.match(/(?:^|\D)(\d{4})[-._](\d{1,2})[-._](\d{1,2})(?!\d)/);
+  if (m) [y, mo, d] = [+m[1], +m[2], +m[3]];
+  else {
+    m = s.match(/(?:^|\D)(\d{1,2})[-._ ](\d{1,2})[-._ ](\d{4}|\d{2})(?!\d)/);
+    if (!m) return null;
+    [d, mo, y] = [+m[1], +m[2], m[3].length === 2 ? 2000 + +m[3] : +m[3]];
+  }
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) return null;
+  return `${y}-${pad(mo)}-${pad(d)}`;
+}
+
 /**
- * Daily Client Sheet, after the bills are read (r.rows hold exact decimal strings):
- *  - each bill line gets its brand from the "Master" sheet
- *  - what came back to the godown per load and item ("Collection Sheet": billed − delivered) is added as returns,
- *    dated with the load's latest bill date, valued before GST like the bills it came from.
+ * Daily Client Sheet, before its rows are read: the sheet's date (file name), who took each load out
+ * ("Cash Collection Details"), the GST rate of each item on the sheet's own bills ("Raw Details", used when the
+ * item has not been bought yet) and the purchase GST rates.
  */
-function dailyExtras(buffer, r) {
-  if (!r.rows.length) return;
+async function dailyPrepare({ buffer, fileName, rates }) {
   const wb = XLSX.read(buffer, { type: 'buffer', dense: true });
+  const da = new Map();
+  const cash = sheetRows(wb, 'Cash Collection Details');
+  if (cash) for (const c of asObjects(cash)) {
+    const load = String(c.loadno ?? '').trim();
+    if (load && c.daname) da.set(load, String(c.daname).trim());
+  }
+  const saleRates = new Map();
+  const raw = sheetRows(wb, 'Raw Details');
+  if (raw) for (const x of asObjects(raw)) {
+    const code = String(x.prodcode ?? '').trim();
+    if (code && !saleRates.has(code) && x.taxpercentage !== null && x.taxpercentage !== undefined && x.taxpercentage !== '') saleRates.set(code, dec(x.taxpercentage));
+  }
+  return { date: sheetDateOf(fileName), da, saleRates, rates: await rates(), wb };
+}
+
+/**
+ * The amount in these files includes GST. The GST on a sale is at the same rate as on the purchase of the item,
+ * so it is split at the item's purchase rate: taxable = amount − GST, CGST = SGST = half.
+ * (Daily sheet: an item not bought yet takes the rate on the sheet's own bills.)
+ */
+function splitGst(out, issues, ctx, kind) {
+  const fromBills = [], none = [], differs = [];
+  for (const r of out) {
+    const code = String(r.sku_code ?? '').trim();
+    let rate = ctx?.rates?.get(code);
+    if (rate === undefined && ctx?.saleRates?.has(code)) { rate = ctx.saleRates.get(code); fromBills.push(r.row_no); }
+    if (rate === undefined) { rate = Z; none.push(r.row_no); }
+    else if (ctx?.saleRates?.has(code) && !ctx.saleRates.get(code).eq(rate)) differs.push(r.row_no);
+    const gross = r.gross.toDecimalPlaces(2);
+    const half = gross.times(rate).div(2).div(rate.plus(100)).toDecimalPlaces(2);
+    r.taxable = gross.minus(half.times(2));
+    r.amount = r.taxable;
+    r.cgst = half; r.sgst = half; r.cgst_pct = rate.div(2); r.sgst_pct = rate.div(2);
+    r.igst = Z; r.igst_pct = Z;
+  }
+  if (fromBills.length) issues.push(issue('info', 'Some items are not in any purchase file yet, so their GST is taken at the rate on this sheet\'s bills ("Raw Details").', fromBills));
+  if (differs.length) issues.push(issue('warning', 'On some items the GST rate of their latest purchase is not the rate on this sheet\'s bills ("Raw Details"). The purchase rate is used; check the item\'s rate.', differs));
+  if (none.length) issues.push(issue('warning', `Some items are not in any purchase file yet${kind === 'daily' ? ' (nor on this sheet\'s bills)' : ''}, so their GST rate is not known and their whole amount is counted as sales. Upload the purchase file first to split the GST.`, none));
+}
+
+/**
+ * Daily Client Sheet, after its rows are read (r.rows hold exact decimal strings):
+ *  - each line gets its brand from the "Master" sheet (else the sheet's own "Brand Desc")
+ *  - a note of how much was billed and how much of it was really delivered (only that is sold).
+ */
+function dailyExtras(buffer, r, ctx) {
+  const wb = ctx?.wb || XLSX.read(buffer, { type: 'buffer', dense: true });
   const master = sheetRows(wb, 'Master');
   const brandOf = new Map();
   if (master) for (const m of asObjects(master)) if (m.material && m.branddesc) brandOf.set(String(m.material).trim(), String(m.branddesc).trim());
-  for (const x of r.rows) x.brand = brandOf.get(String(x.sku_code).trim()) || null;
+  for (const x of r.rows) x.brand = brandOf.get(String(x.sku_code).trim()) || x.brand || null;
   r.skuBrands = brandOf;   // kept, for files without brands (wholesale)
 
   const coll = sheetRows(wb, 'Collection Sheet');
-  if (!coll) {
-    r.issues.push(issue('warning', 'This file has no "Collection Sheet", so goods that came back to the godown are not added back to stock.'));
-    return;
-  }
-  // per load: the latest bill date; per load + item: taxable share of the bill value (to take GST out of the returned value)
-  const loadDate = new Map(), share = new Map();
-  for (const x of r.rows) {
-    const load = String(x.load_no || '').trim();
-    if (!load) continue;
-    if (!loadDate.has(load) || x.doc_date > loadDate.get(load)) loadDate.set(load, x.doc_date);
-    const k = `${load}|${x.sku_code}`;
-    const s = share.get(k) || { taxable: Z, total: Z };
-    const t = dec(x.taxable);
-    s.taxable = s.taxable.plus(t);
-    s.total = s.total.plus(t).plus(dec(x.cgst)).plus(dec(x.sgst)).plus(dec(x.igst)).plus(dec(x.cess));
-    share.set(k, s);
-  }
-  const unknown = [];
-  let qty = Z, value = Z, n = 0;
-  for (const c of asObjects(coll)) {
+  let billed = Z, delivered = Z;
+  if (coll) for (const c of asObjects(coll)) {
     const load = String(c.loadno ?? '').trim();
     if (!load || /total/i.test(load)) continue;
-    const back = dec(c.invoiceqty).minus(dec(c.totaldeliveredqty));
-    if (back.lte(0)) continue;
-    const date = loadDate.get(load);
-    if (!date) { unknown.push(c._row); continue; }
-    const code = String(c.materialno ?? '').trim();
-    const withTax = dec(c.netamount).minus(dec(c.totalamounttobecollected)).toDecimalPlaces(2);
-    const s = share.get(`${load}|${code}`);
-    const taxable = s && s.total.gt(0) ? withTax.times(s.taxable).div(s.total).toDecimalPlaces(2) : withTax;
-    const tax = withTax.minus(taxable);
-    const half = tax.div(2).toDecimalPlaces(2);
-    r.rows.push({
-      row_no: 100000 + c._row, doc_type: 'credit_note', doc_date: date, doc_no: `Load ${load}`, party_name: 'Came back to godown',
-      note_type: 'Short supply / returned', sku_code: code, sku_name: c.materialnodesc ?? null, brand: brandOf.get(code) || c.branddesc || null,
-      qty: back.toFixed(), mrp: dec(c.mrp).toFixed(2), taxable: taxable.toFixed(2), cgst: half.toFixed(2), sgst: tax.minus(half).toFixed(2),
-      doc_value: '0',
-    });
-    qty = qty.plus(back); value = value.plus(taxable); n++;
+    billed = billed.plus(dec(c.invoiceqty));
+    delivered = delivered.plus(dec(c.totaldeliveredqty));
   }
-  // a return "bill" is the load: its value is the sum of its lines
-  const byDoc = new Map();
-  for (const x of r.rows) if (x.doc_type === 'credit_note') byDoc.set(x.doc_no, (byDoc.get(x.doc_no) || Z).plus(dec(x.taxable)).plus(dec(x.cgst)).plus(dec(x.sgst)));
-  for (const x of r.rows) if (x.doc_type === 'credit_note') x.doc_value = byDoc.get(x.doc_no).toFixed(2);
-  if (unknown.length) r.issues.push(issue('warning', 'Some loads in the "Collection Sheet" have no bills in "Raw Details", so what came back on them is not counted.', unknown));
-  r.stats.returned_qty = qty.toFixed();
-  r.stats.returned_value = value.toFixed(2);
-  r.stats.returned_lines = n;
+  const notDelivered = billed.minus(delivered);
+  Object.assign(r.stats, { billed_qty: billed.toFixed(), delivered_qty: delivered.toFixed(), not_delivered_qty: notDelivered.toFixed() });
+  if (billed.gt(0)) {
+    const n = x => Number(x).toLocaleString('en-IN');
+    r.issues.push(issue('info', `Counted as sold: ${n(delivered)} packets delivered, of ${n(billed)} billed. ` +
+      `The other ${n(notDelivered)} (returned to the godown or short supplied) were not delivered, so they are not sold and stay in stock.`));
+  }
 }

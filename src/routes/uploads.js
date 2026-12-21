@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import multer from 'multer';
+import Decimal from 'decimal.js';
 import { db, bulkInsert } from '../db.js';
 import { requireAuth, requireRole, hasRole } from '../auth.js';
 import { HttpError, wrap, uuidParam } from '../http.js';
@@ -88,10 +89,42 @@ async function guessStockCompany(orgId, body, codeColumn, brands) {
   return hits.find(h => brands.includes(h.company))?.company || brands[0];
 }
 
-/** The mapping applied to a file's rows, plus what the file type adds from the rest of the workbook (Britannia: returns). */
-function importRows(type, buffer, body, mapping, opts) {
-  const r = applyMapping(type, body, mapping, opts);
-  if (!r.errors) REPORT_TYPES[type].afterImport?.(buffer, r);
+/**
+ * The GST rate (CGST + SGST + IGST %) of each Britannia item: from its latest purchase, else from earlier
+ * Britannia sales lines. The GST on a sale is at the same rate as on the purchase.
+ */
+async function gstRates(orgId) {
+  const rows = (await db.query(
+    `select distinct on (sku_code) sku_code, pct, tax, taxable from (
+       select d.sku_code, d.cgst_pct + d.sgst_pct + d.igst_pct pct, d.cgst + d.sgst + d.igst tax, d.taxable,
+              case when d.doc_type = 'purchase' then 1 else 2 end pri, d.doc_date, d.id
+       from doc_lines d join uploads u on u.id = d.upload_id
+       where d.org_id=$1 and u.company='britannia' and u.status='active' and d.doc_type in ('purchase','sales') and d.taxable > 0
+         and (d.doc_type = 'purchase' or d.cgst_pct + d.sgst_pct + d.igst_pct > 0)) x
+     order by sku_code, pri, doc_date desc, id desc`, [orgId])).rows;
+  const RATES = [0, 0.1, 0.25, 1, 1.5, 3, 5, 6, 7.5, 12, 18, 28, 40];
+  const out = new Map();
+  for (const r of rows) {
+    let pct = new Decimal(r.pct);
+    // a purchase line without the % printed: the rate its GST amount is of the taxable amount
+    if (pct.isZero() && Number(r.tax) > 0) {
+      const got = Number(r.tax) / Number(r.taxable) * 100;
+      pct = new Decimal(RATES.reduce((a, x) => (Math.abs(x - got) < Math.abs(a - got) ? x : a), 0));
+    }
+    out.set(String(r.sku_code).trim(), pct);
+  }
+  return out;
+}
+
+/**
+ * The mapping applied to a file's rows. A file type may first read what it needs from the rest of the workbook,
+ * its file name and earlier uploads (prepare; Britannia: the sheet date, GST rates), and add to the rows after.
+ */
+async function importRows(orgId, type, buffer, fileName, body, mapping, opts) {
+  const T = REPORT_TYPES[type];
+  const ctx = T.prepare ? await T.prepare({ buffer, fileName, rates: () => gstRates(orgId) }) : null;
+  const r = applyMapping(type, body, mapping, { ...opts, ctx });
+  if (!r.errors) T.afterImport?.(buffer, r, ctx);
   return r;
 }
 
@@ -166,7 +199,8 @@ async function analyse(orgId, buffer, fileName, opts = {}) {
       `select * from mapping_templates where org_id=$1 and report_type=$2 order by updated_at desc limit 1`, [orgId, type])).rows[0];
     const guess = suggestMapping(type, headers);
     const carried = {};
-    if (prev) for (const [k, h] of Object.entries(prev.mapping)) if (headers.includes(h)) carried[k] = h;
+    const keys = new Set(REPORT_TYPES[type].fields.map(f => f.key));
+    if (prev) for (const [k, h] of Object.entries(prev.mapping)) if (keys.has(k) && headers.includes(h)) carried[k] = h;
     result.mapping = { ...guess, ...carried };
     if (prev) result.date_format = prev.date_format;
   }
@@ -183,7 +217,7 @@ async function analyse(orgId, buffer, fileName, opts = {}) {
       : brands.length > 1 ? await guessStockCompany(orgId, body, result.mapping.sku_code, brands) : brands[0];
   }
   // Dry run so the person sees problems before saving (it uses up the rows read from the sheet)
-  const dry = importRows(type, buffer, body, result.mapping, { dateFormat: result.date_format, banner: period, homeState: opts.homeState, accept: opts.accept, company: stockCompany || company });
+  const dry = await importRows(orgId, type, buffer, fileName, body, result.mapping, { dateFormat: result.date_format, banner: period, homeState: opts.homeState, accept: opts.accept, company: stockCompany || company });
   result.check = { errors: dry.errors, issues: dry.issues, reconciliation: dry.reconciliation, stats: dry.stats, period: dry.period };
   result.needs_mapping = !result.template || dry.errors;
   if (stockCompany) Object.assign(result, { stock_company: stockCompany, stock_companies: brands.length > 1 ? brands : null });
@@ -259,7 +293,7 @@ async function commitFile(req, res, { token, report_type, header_row, mapping, d
   for (const h of Object.values(mapping || {})) if (h && !headers.includes(h)) throw new HttpError(400, `Column "${h}" is not in this file.`);
   const accept = acceptList(req.body.accept);
   await breathe();
-  const r = importRows(report_type, buffer, body, mapping, { dateFormat: date_format, banner, homeState: req.user.org_state, accept, company });
+  const r = await importRows(req.user.org_id, report_type, buffer, meta.name, body, mapping, { dateFormat: date_format, banner, homeState: req.user.org_state, accept, company });
   const corrections = r.issues.find(i => i.corrections)?.corrections || [];
   if (r.errors) throw new HttpError(422, 'This file has problems that must be fixed before saving.', { issues: r.issues, reconciliation: r.reconciliation });
 
@@ -496,7 +530,7 @@ async function readBack(u, homeState, company) {
   const banner = periodOf(bannerOf(grid, s.header_row));
   grid = null;
   addDerived(REPORT_TYPES[u.report_type], headers, body);
-  const r = importRows(u.report_type, buffer, body, s.mapping, { dateFormat: s.date_format, banner, homeState, accept: s.accept || [], company });
+  const r = await importRows(u.org_id, u.report_type, buffer, u.file_name, body, s.mapping, { dateFormat: s.date_format, banner, homeState, accept: s.accept || [], company });
   // with the exact settings the file was accepted once already; a saved format may have changed since
   return r.rows.length && (exact || !r.errors) ? r : null;
 }
